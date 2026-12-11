@@ -23,6 +23,7 @@ current version survives and old WAL records/segments are reclaimed.
 
 import copy
 import errno
+import hashlib
 import json
 import os
 import re
@@ -31,9 +32,25 @@ import time
 
 from .errors import ApiError, bad_request, conflict, not_found, precondition_failed
 from .wal import encode_frame, parse_frames
+from .blockstream import (
+    BLOCK_SIZE,
+    CHUNK_SIZE,
+    INSTR_WRITE,
+    INSTR_ZERO,
+    INSTR_COMPARE_WRITE,
+    STREAM_MAGIC,
+    STREAM_HEADER,
+    SEGMENT_HEADER,
+    BlockStreamError,
+    parse_stream,
+)
+from .blockstore import BlockStore, apply_segments, layout_at
 
 RES_EXCLUSIVE = "exclusive_write"
 RES_ALL = "all_registered_writable"
+
+# 64 GiB of 4 KiB blocks is the default volume size.
+DEFAULT_BLOCK_COUNT = 64 * 1024 ** 3 // BLOCK_SIZE
 
 _RES_ALIASES = {
     "exclusive_write": RES_EXCLUSIVE,
@@ -78,15 +95,39 @@ def version_at(volume, commit):
     return None
 
 
-def _new_volume(vid, commit):
+def _new_volume(vid, commit, block_count=DEFAULT_BLOCK_COUNT):
     return {
         "id": vid,
         "generation": 0,
         "created_commit": commit,
+        "block_count": block_count,
         "ports": {},
         "reservation": None,
         "versions": [[commit, {}]],
+        # Commit-ordered full sparse block layouts; [[commit, extents], ...].
+        "block_versions": [[commit, []]],
     }
+
+
+def _positive_int(value, what, *, allow_none=False):
+    if value is None and allow_none:
+        return None
+    if isinstance(value, bool) or not isinstance(value, int) or value <= 0:
+        raise bad_request("%s must be a positive integer" % what)
+    return value
+
+
+def parse_block_count(block_count=None, blocks=None, size_bytes=None):
+    """Resolve a create-volume size specification to a positive block count."""
+    raw = block_count if block_count is not None else blocks
+    if raw is not None:
+        return _positive_int(raw, "block_count")
+    if size_bytes is not None:
+        size = _positive_int(size_bytes, "size_bytes")
+        if size % BLOCK_SIZE != 0:
+            raise bad_request("size_bytes must be a multiple of %d" % BLOCK_SIZE)
+        return size // BLOCK_SIZE
+    return DEFAULT_BLOCK_COUNT
 
 
 def apply_ops(state, ops, commit):
@@ -96,7 +137,10 @@ def apply_ops(state, ops, commit):
         if kind == "create_volume":
             vid = op["volume"]
             if vid not in state["volumes"]:
-                state["volumes"][vid] = _new_volume(vid, commit)
+                bc = op.get("block_count", DEFAULT_BLOCK_COUNT)
+                if isinstance(bc, bool) or not isinstance(bc, int) or bc <= 0:
+                    bc = DEFAULT_BLOCK_COUNT
+                state["volumes"][vid] = _new_volume(vid, commit, bc)
             continue
 
         vol = state["volumes"].get(op.get("volume"))
@@ -134,6 +178,14 @@ def apply_ops(state, ops, commit):
             data = copy.deepcopy(volume_data(vol))
             data.update(copy.deepcopy(op["data"]))
             vol["versions"].append([commit, data])
+        elif kind == "block_stream":
+            prior = vol.get("block_versions")
+            base_layout = prior[-1][1] if prior else []
+            new_layout = apply_segments(base_layout, op.get("segments") or [])
+            vol.setdefault("block_versions", []).append([commit, new_layout])
+            # A block batch is a mutating write: the volume generation advances
+            # so clients can CAS against the generation they last observed.
+            vol["generation"] += 1
         elif kind == "preempt":
             old_key = op["old_key"]
             for pid in [p for p, info in vol["ports"].items() if info["key"] == old_key]:
@@ -159,6 +211,27 @@ def trim_versions(state, cutoff, keep_newer):
             kept.extend(newer)
         vol["versions"] = kept
 
+        block_entries = vol.get("block_versions")
+        if block_entries is not None:
+            bentries = sorted(block_entries, key=lambda v: v[0])
+            bolder = [v for v in bentries if v[0] <= cutoff]
+            bnewer = [v for v in bentries if v[0] > cutoff]
+            bkept = []
+            if bolder:
+                bkept.append(bolder[-1])
+            if keep_newer:
+                bkept.extend(bnewer)
+            vol["block_versions"] = bkept
+
+
+def normalize_state(state):
+    """Fill block-layer fields for states checkpointed by older versions."""
+    for vol in state.get("volumes", {}).values():
+        vol.setdefault("block_count", DEFAULT_BLOCK_COUNT)
+        if not vol.get("block_versions"):
+            vol["block_versions"] = [[vol.get("created_commit", state.get("commit", 0)), []]]
+    return state
+
 
 class Engine:
     def __init__(self, data_dir, fsync=True, segment_bytes=1024 * 1024,
@@ -171,6 +244,8 @@ class Engine:
 
         self.lock = threading.RLock()
         self._merge_lock = threading.Lock()
+
+        self.store = BlockStore(self.data_dir)
 
         self.state = empty_state()
         self._base_state = empty_state()
@@ -311,6 +386,7 @@ class Engine:
         report = {
             "ok": True,
             "cleaned_residue": [],
+            "cleaned_staging": [],
             "truncated": [],
             "invalidated_txns": [],
             "replayed_txns": 0,
@@ -328,6 +404,13 @@ class Engine:
                     report["cleaned_residue"].append(os.path.basename(path))
                 except OSError:
                     pass
+
+            # Uncommitted block-stream spools are staging residue from a crash;
+            # committed block bytes live in immutable delta files referenced by
+            # replayed transactions and are kept (recovery is idempotent).
+            report["cleaned_staging"] = [
+                item["file"] for item in self.store.clear_staging()
+            ]
 
             files = []
             if os.path.exists(self._base_path()):
@@ -397,6 +480,7 @@ class Engine:
             state = copy.deepcopy(base_state) if base_state is not None else empty_state()
             if base_state is not None:
                 state["commit"] = base_commit
+            normalize_state(state)
 
             seen_txns = set()
             seen_commits = set()
@@ -418,7 +502,9 @@ class Engine:
                 applied_commits.append(commit)
 
             self.state = state
-            self._base_state = copy.deepcopy(base_state) if base_state is not None else empty_state()
+            base_for_engine = copy.deepcopy(base_state) if base_state is not None else empty_state()
+            normalize_state(base_for_engine)
+            self._base_state = base_for_engine
             self._base_commit = base_commit
             self._events = applied_events
             self.commit = max([base_commit] + applied_commits)
@@ -518,12 +604,16 @@ class Engine:
             return self._commit_locked(kind, ops)
 
     # ------------------------------------------------------------ volumes
-    def create_volume(self, vid):
+    def create_volume(self, vid, block_count=None, size_bytes=None, blocks=None):
         _check_id(vid, "volume id")
+        bc = parse_block_count(block_count, blocks, size_bytes)
         with self.lock:
             if vid in self.state["volumes"]:
                 raise conflict("volume %r already exists" % vid, "volume_exists")
-            commit, _ = self._commit_locked("create_volume", [{"op": "create_volume", "volume": vid}])
+            commit, _ = self._commit_locked(
+                "create_volume",
+                [{"op": "create_volume", "volume": vid, "block_count": bc}],
+            )
             vol = self.state["volumes"][vid]
             return self._volume_view(vol, commit)
 
@@ -536,10 +626,14 @@ class Engine:
             return self._volume_view(self._vol(vid))
 
     def _volume_view(self, vol, commit=None):
+        current_layout = vol.get("block_versions", [[vol.get("created_commit", 0), []]])[-1][1]
         return {
             "id": vol["id"],
             "generation": vol["generation"],
             "created_commit": vol["created_commit"],
+            "block_count": vol.get("block_count", DEFAULT_BLOCK_COUNT),
+            "block_size": BLOCK_SIZE,
+            "block_extents": len(current_layout),
             "ports": {p: {"key": i["key"]} for p, i in vol["ports"].items()},
             "reservation": copy.deepcopy(vol["reservation"]),
             "data": copy.deepcopy(volume_data(vol)),
@@ -643,6 +737,297 @@ class Engine:
                 "generation": self.state["volumes"][vid]["generation"],
                 "commit": commit,
             }
+
+    # ------------------------------------------------------- block streams
+    @staticmethod
+    def _quiet_remove(path):
+        try:
+            if path and os.path.exists(path):
+                os.remove(path)
+        except OSError:
+            pass
+
+    def _validate_range(self, vol, start, count):
+        if isinstance(start, bool) or not isinstance(start, int) or start < 0:
+            raise bad_request("start must be a non-negative integer")
+        bc = vol.get("block_count", DEFAULT_BLOCK_COUNT)
+        if count is None:
+            count = bc - start
+        else:
+            if isinstance(count, bool) or not isinstance(count, int) or count <= 0:
+                raise bad_request("count must be a positive integer")
+        if start + count > bc:
+            raise ApiError(
+                400, "block_range_out_of_bounds",
+                "range blocks [%d, %d) exceeds volume block count %d" % (start, start + count, bc),
+                details={"start": start, "count": count, "block_count": bc},
+            )
+        return start, count, bc
+
+    def _layout_for_view_locked(self, vol, commit=None, snapshot=None):
+        if snapshot is not None:
+            snap = self._snapshot(snapshot)
+            commit = snap["commit"]
+        if commit is None:
+            bv = vol.get("block_versions") or [[vol.get("created_commit", 0), []]]
+            return bv[-1][1]
+        if isinstance(commit, bool) or not isinstance(commit, int):
+            raise bad_request("commit must be an integer")
+        if commit > self.commit:
+            raise bad_request("commit %d is ahead of current commit %d" % (commit, self.commit))
+        floor = max(self._base_commit, self._merge_floor)
+        if commit < floor:
+            raise conflict(
+                "commit %d is older than the retained base commit %d" % (commit, floor),
+                "snapshot_too_old",
+            )
+        return layout_at(vol.get("block_versions", []), commit)
+
+    def _check_compare_values_locked(self, vol, plan, spool_path):
+        """Verify every compare-write's expected half against current blocks."""
+        layout = vol.get("block_versions", [[vol["created_commit"], []]])[-1][1]
+        with open(spool_path, "rb") as sp:
+            for seg in plan.segments:
+                if seg.instr != INSTR_COMPARE_WRITE:
+                    continue
+                expected_len = seg.blocks * BLOCK_SIZE
+                sp.seek(seg.spool_offset)
+                offset_in_segment = 0
+                for chunk in self.store.iter_range_chunks(
+                    layout, seg.start, seg.blocks, CHUNK_SIZE
+                ):
+                    want = sp.read(len(chunk))
+                    if len(want) != len(chunk):
+                        raise ApiError(
+                            409, "block_compare_mismatch",
+                            "compare-write segment %d payload is truncated" % seg.index,
+                        )
+                    if want != chunk:
+                        mismatch_block = seg.start
+                        for off in range(0, len(chunk), BLOCK_SIZE):
+                            block_no = seg.start + offset_in_segment // BLOCK_SIZE + off // BLOCK_SIZE
+                            if chunk[off:off + BLOCK_SIZE] != want[off:off + BLOCK_SIZE]:
+                                mismatch_block = block_no
+                                break
+                        raise ApiError(
+                            409, "block_compare_mismatch",
+                            "compare-write on volume %r rejected: current value at block %d "
+                            "does not match the expected value" % (vol["id"], mismatch_block),
+                            details={
+                                "segment_index": seg.index,
+                                "start_block": seg.start,
+                                "mismatch_block": mismatch_block,
+                                "instruction": INSTR_COMPARE_WRITE,
+                            },
+                        )
+                    offset_in_segment += len(chunk)
+                if offset_in_segment != expected_len:
+                    raise ApiError(
+                        409, "block_compare_mismatch",
+                        "compare-write segment %d length mismatch" % seg.index,
+                    )
+
+    def commit_block_stream(self, vid, port, key, source, expected_generation=None):
+        """Validate and atomically commit one SANB batch.
+
+        ``source`` is a binary file-like, bytes, or a path.  Structural parsing
+        and CRC/spooling happen streaming (bounded memory); all authorization,
+        generation, reservation and compare-value checks plus the WAL commit
+        happen under the engine lock, so a rejection changes nothing.
+        """
+        _check_key(key)
+        spool_path = self.store.new_spool_path()
+        spool_fh = open(spool_path, "wb", buffering=CHUNK_SIZE)
+        plan = None
+        try:
+            with self.lock:
+                vol = self._vol(vid)
+                block_limit = vol.get("block_count", DEFAULT_BLOCK_COUNT)
+            try:
+                plan = parse_stream(
+                    source, block_limit=block_limit, spool_fh=spool_fh,
+                    chunk_size=CHUNK_SIZE,
+                )
+                spool_fh.flush()
+                if self.fsync:
+                    os.fsync(spool_fh.fileno())
+            finally:
+                spool_fh.close()
+        except BaseException:
+            try:
+                spool_fh.close()
+            except OSError:
+                pass
+            self._quiet_remove(spool_path)
+            raise
+
+        try:
+            with self.lock:
+                vol = self._vol(vid)
+                self._check_port(vol, port, key)
+                self._check_generation(vol, expected_generation)
+                res = vol["reservation"]
+                if res is not None and res["type"] == RES_EXCLUSIVE and res.get("holder") != port:
+                    raise conflict(
+                        "volume %r is exclusively reserved by another port" % vid,
+                        "exclusive_reservation",
+                    )
+                # Current-value comparison is the last validation before publish.
+                self._check_compare_values_locked(vol, plan, spool_path)
+
+                commit = self.commit + 1
+                delta_rel = self.store.publish_spool(spool_path, vid, commit)
+                spool_path = None  # ownership moved into the block store
+
+                op_segments = []
+                n_write = n_zero = n_compare = 0
+                n_blocks = 0
+                for seg in plan.segments:
+                    item = {"i": seg.instr, "s": seg.start, "n": seg.blocks}
+                    n_blocks += seg.blocks
+                    if seg.instr == INSTR_ZERO:
+                        n_zero += 1
+                    else:
+                        data_offset = seg.spool_offset
+                        data_len = seg.blocks * BLOCK_SIZE
+                        if seg.instr == INSTR_COMPARE_WRITE:
+                            n_compare += 1
+                            # Payload is current||new; the committed extent is new.
+                            data_offset += data_len
+                        else:
+                            n_write += 1
+                        item.update({"f": delta_rel, "o": data_offset, "l": data_len})
+                    op_segments.append(item)
+
+                op = {
+                    "op": "block_stream",
+                    "volume": vid,
+                    "port": port,
+                    "key": key,
+                    "segments": op_segments,
+                }
+                commit2, tid = self._commit_locked("block_stream", [op])
+                if commit2 != commit:  # pragma: no cover - lock makes this impossible
+                    raise ApiError(500, "commit_number_conflict", "unexpected commit assignment")
+                new_vol = self.state["volumes"][vid]
+                return {
+                    "volume": vid,
+                    "commit": commit2,
+                    "txn": tid,
+                    "generation": new_vol["generation"],
+                    "segments": len(op_segments),
+                    "write_segments": n_write,
+                    "zero_segments": n_zero,
+                    "compare_segments": n_compare,
+                    "blocks": n_blocks,
+                    "stream_bytes": plan.size,
+                }
+        except ApiError:
+            raise
+        finally:
+            if spool_path is not None:
+                self._quiet_remove(spool_path)
+
+    def build_export_plan(self, vid, start=0, count=None, commit=None, snapshot=None):
+        """Return ascending, disjoint, non-all-zero type-1 export segments.
+
+        Each plan item is ``{start, count, file, offset, length, crc}`` where
+        ``file/offset/length`` address the payload bytes in an immutable delta
+        file and ``crc`` is the CRC32 of the emitted payload (computed in a
+        streaming pre-pass).  Range/snapshot resolution is done under the lock;
+        file scanning happens afterwards without holding it.
+        """
+        with self.lock:
+            vol = self._vol(vid)
+            start, count, _bc = self._validate_range(vol, start, count)
+            layout = self._layout_for_view_locked(vol, commit, snapshot)
+            candidates = []
+            range_end = start + count
+            for es, ee, ref in sorted(layout, key=lambda e: e[0]):
+                if ee <= start or es >= range_end or ref is None:
+                    continue
+                a = max(es, start)
+                b = min(ee, range_end)
+                file_offset = int(ref["o"]) + (a - es) * BLOCK_SIZE
+                length = (b - a) * BLOCK_SIZE
+                candidates.append({
+                    "start": a,
+                    "count": b - a,
+                    "file": ref["f"],
+                    "offset": file_offset,
+                    "length": length,
+                })
+
+        plan = []
+        for cand in candidates:
+            crc, all_zero = self.store.scan_region(
+                cand["file"], cand["offset"], cand["length"]
+            )
+            # The exported stream only carries non-all-zero write segments.
+            if all_zero:
+                continue
+            cand["crc"] = crc
+            plan.append(cand)
+        return plan
+
+    @staticmethod
+    def export_length(plan):
+        return STREAM_HEADER.size + sum(SEGMENT_HEADER.size + s["length"] for s in plan)
+
+    def iter_export_bytes(self, plan, chunk_size=CHUNK_SIZE):
+        """Yield the complete SANB export for ``plan`` in bounded chunks."""
+        yield STREAM_HEADER.pack(STREAM_MAGIC, len(plan))
+        for seg in plan:
+            yield SEGMENT_HEADER.pack(
+                INSTR_WRITE, seg["start"], seg["count"], seg["length"], seg["crc"]
+            )
+            with open(self.store.abs_path(seg["file"]), "rb") as fh:
+                fh.seek(seg["offset"])
+                remaining = seg["length"]
+                while remaining > 0:
+                    chunk = fh.read(min(chunk_size, remaining))
+                    if not chunk:
+                        raise ApiError(
+                            500, "block_extent_missing",
+                            "committed block extent %s is unreadable" % seg["file"],
+                        )
+                    yield chunk
+                    remaining -= len(chunk)
+
+    def export_block_stream(self, vid, start=0, count=None, commit=None, snapshot=None):
+        """Convenience generator producing the full SANB export byte stream."""
+        plan = self.build_export_plan(vid, start, count, commit=commit, snapshot=snapshot)
+        return self.iter_export_bytes(plan)
+
+    def export_block_stream_to_file(self, vid, dest_path, start=0, count=None,
+                                    commit=None, snapshot=None):
+        plan = self.build_export_plan(vid, start, count, commit=commit, snapshot=snapshot)
+        total = 0
+        with open(dest_path, "wb") as fh:
+            for chunk in self.iter_export_bytes(plan):
+                fh.write(chunk)
+                total += len(chunk)
+        return {"segments": len(plan), "bytes": total, "length": self.export_length(plan)}
+
+    def read_blocks(self, vid, start=0, count=1, commit=None, snapshot=None):
+        """Read a block range as raw bytes (small ranges / tests)."""
+        with self.lock:
+            vol = self._vol(vid)
+            start, count, _bc = self._validate_range(vol, start, count)
+            layout = self._layout_for_view_locked(vol, commit, snapshot)
+            return b"".join(self.store.iter_range_chunks(layout, start, count))
+
+    def hash_blocks(self, vid, start=0, count=None, commit=None, snapshot=None):
+        """Streaming SHA-256 of a block range (used by verification tooling)."""
+        digest = hashlib.sha256()
+        with self.lock:
+            vol = self._vol(vid)
+            start, count, _bc = self._validate_range(vol, start, count)
+            layout = self._layout_for_view_locked(vol, commit, snapshot)
+            chunks = list(self.store.iter_range_chunks(layout, start, count))
+        for chunk in chunks:
+            digest.update(chunk)
+        return digest.hexdigest()
 
     # ------------------------------------------------------------ preempt
     def preempt(self, port, old_key, new_key, volumes, expected_generation=None):
@@ -812,12 +1197,24 @@ class Engine:
 
             with self.lock:
                 self._merge_floor = 0
+                block_removed = 0
+                block_reclaimed = 0
+                block_gc_names = []
                 if error is None:
                     self._base_state = copy.deepcopy(base_state)
                     self._base_commit = cutoff
                     # Keep events that committed while the base file was being
                     # written; they live in segments the merge did not remove.
                     self._events = [e for e in self._events if e["commit"] > cutoff]
+                    # Online block reclamation: delete immutable delta files no
+                    # retained layout (cutoff snapshot view + newer versions)
+                    # references.  Done under the lock so a concurrent block
+                    # commit cannot publish a delta that GC then unlinks.
+                    keep_refs = set()
+                    for vol in self.state["volumes"].values():
+                        for _c, layout in vol.get("block_versions", []):
+                            keep_refs.update(self.store.referenced_files([layout]))
+                    block_removed, block_reclaimed, block_gc_names = self.store.gc(keep_refs)
                 return {
                     "ok": error is None,
                     "error": str(error) if error else None,
@@ -828,6 +1225,9 @@ class Engine:
                     "records_pruned": pruned_events if error is None else 0,
                     "versions_pruned": (before_versions - after_versions) if error is None else 0,
                     "retained_events": len(self._events),
+                    "block_files_removed": block_removed,
+                    "block_bytes_reclaimed": block_reclaimed,
+                    "block_files_reclaimed": block_gc_names,
                 }
 
     def _version_entries_locked(self):
@@ -841,6 +1241,13 @@ class Engine:
             kept = ([older[-1]] if older else []) + newer
             vol["versions"] = kept
 
+            block_entries = vol.get("block_versions")
+            if block_entries is not None:
+                bentries = sorted(block_entries, key=lambda v: v[0])
+                bolder = [v for v in bentries if v[0] <= cutoff]
+                bnewer = [v for v in bentries if v[0] > cutoff]
+                vol["block_versions"] = ([bolder[-1]] if bolder else []) + bnewer
+
     # --------------------------------------------------------------- stats
     def stats(self):
         with self.lock:
@@ -853,6 +1260,16 @@ class Engine:
             for p in self._segment_paths():
                 wal_bytes += os.path.getsize(p)
                 files.append(os.path.basename(p))
+            block_bytes, block_files = self.store.disk_bytes()
+            block_extents = 0
+            block_versions = 0
+            block_count_total = 0
+            for vol in self.state["volumes"].values():
+                bv = vol.get("block_versions", [])
+                block_versions += len(bv)
+                if bv:
+                    block_extents += len(bv[-1][1])
+                block_count_total += vol.get("block_count", DEFAULT_BLOCK_COUNT)
             return {
                 "commit": self.commit,
                 "base_commit": self._base_commit,
@@ -865,5 +1282,24 @@ class Engine:
                 "events": len(self._events),
                 "wal_bytes": wal_bytes,
                 "wal_files": sorted(files),
+                "block_size": BLOCK_SIZE,
+                "block_count_total": block_count_total,
+                "block_versions": block_versions,
+                "block_extents": block_extents,
+                "block_bytes": block_bytes,
+                "block_files": block_files,
                 "last_recovery": self.last_recovery,
             }
+
+
+# Convenience aliases for the block-stream API (same implementation).
+Engine.receive_block_stream = Engine.commit_block_stream
+Engine.submit_block_stream = Engine.commit_block_stream
+Engine.commit_blocks = Engine.commit_block_stream
+Engine.write_block_stream = Engine.commit_block_stream
+Engine.export_blocks = Engine.export_block_stream
+Engine.stream_blocks = Engine.export_block_stream
+Engine.send_block_stream = Engine.export_block_stream
+Engine.get_block_stream = Engine.export_block_stream
+Engine.read_block_range = Engine.read_blocks
+Engine.block_hash = Engine.hash_blocks

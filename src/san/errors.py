@@ -2,14 +2,18 @@
 
 
 class ApiError(Exception):
-    def __init__(self, status, code, message):
+    def __init__(self, status, code, message, details=None):
         super().__init__(message)
         self.status = status
         self.code = code
         self.message = message
+        self.details = details
 
     def to_dict(self):
-        return {"error": {"code": self.code, "message": self.message}}
+        err = {"code": self.code, "message": self.message}
+        if self.details:
+            err["details"] = self.details
+        return {"error": err}
 
 
 def bad_request(message, code="invalid_request"):

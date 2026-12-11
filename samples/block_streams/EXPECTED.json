@@ -1,0 +1,65 @@
+{
+  "block_limit": 64,
+  "cases": {
+    "bad_crc.bin": {
+      "offset": 8,
+      "reason": "crc_mismatch",
+      "size": 4125
+    },
+    "bad_magic.bin": {
+      "offset": 0,
+      "reason": "bad_magic",
+      "size": 8
+    },
+    "compare_length_mismatch.bin": {
+      "offset": 8,
+      "reason": "compare_length_mismatch",
+      "size": 4125
+    },
+    "legal.sanb": {
+      "instructions": [
+        1,
+        2,
+        3
+      ],
+      "ok": true,
+      "segments": 3,
+      "size": 16455
+    },
+    "overlap.bin": {
+      "offset": 16413,
+      "reason": "segments_overlap",
+      "size": 24626
+    },
+    "range_out_of_bounds.bin": {
+      "offset": 8,
+      "reason": "block_out_of_bounds",
+      "size": 29
+    },
+    "trailing_bytes.bin": {
+      "offset": 29,
+      "reason": "trailing_bytes",
+      "size": 43
+    },
+    "truncated_segment_header.bin": {
+      "offset": 8,
+      "reason": "truncated_segment_header",
+      "size": 18
+    },
+    "truncated_tail.bin": {
+      "offset": 4125,
+      "reason": "truncated_payload",
+      "size": 4246
+    },
+    "unknown_instruction.bin": {
+      "offset": 8,
+      "reason": "unknown_instruction",
+      "size": 29
+    },
+    "zero_block_count.bin": {
+      "offset": 8,
+      "reason": "zero_block_count",
+      "size": 29
+    }
+  }
+}

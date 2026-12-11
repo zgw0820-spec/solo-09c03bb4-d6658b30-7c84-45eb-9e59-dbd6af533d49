@@ -24,9 +24,11 @@ SAN_DATA_DIR=/tmp/san python3 server.py
 python3 -m unittest discover -s tests -t .
 ```
 
-The suite covers the state machine, HTTP API, and recovery over checked-in crash
-samples (`tests/test_samples.py` against `samples/`). Regenerate samples with
-`python3 samples/make_samples.py`.
+The suite covers the state machine, HTTP API, block streams, and recovery over
+checked-in crash samples (`tests/test_samples.py` against `samples/` and
+`tests/test_block_samples.py` against `samples/block_streams/`). Regenerate
+samples with `python3 samples/make_samples.py` and
+`python3 samples/make_block_samples.py`.
 
 ## Design
 
@@ -67,5 +69,25 @@ oldest open snapshot (current commit when none). It writes a base checkpoint,
 prunes versions/records at or below the cutoff while keeping what the cutoff
 snapshot needs, and deletes old segments. With no snapshot open it reclaims all
 old records and segments.
+
+**Block layer (SANB).** Volumes additionally expose a sparse 4 KiB block space
+(default 64 GiB; create with `block_count`/`blocks`/`size_bytes`). A binary
+big-endian `SANB` stream batches write (1), zero (2) and compare-write (3)
+segments with per-segment CRC32, u64 start and u32 positive count. The parser
+runs in fixed-size chunks and spools payloads under `blocks/staging/`; after
+key/reservation/generation checks and compare-value verification pass, the
+spool is renamed to an immutable `blocks/v-<hash>/d-<commit>.bin` delta and a
+metadata-only `block_stream` transaction is committed through the same WAL.
+Any validation failure rejects the whole batch with no block, generation or
+commit change and reports the stream byte offset plus reason. Each block commit
+appends a full sparse layout version, so snapshots pin block views exactly like
+the JSON documents; merge prunes old block layouts and unlinks delta files no
+retained view references (`block_bytes_reclaimed`). Recovery clears staging and
+replays committed block transactions idempotently. Exports are ascending,
+disjoint, non-all-zero type-1 streams over the current or a snapshot view
+(whole volume or range) and round-trip into an equal empty volume. The
+streaming codec/client keep a 32 MiB transfer under a 16 MiB traced-memory
+increase; see `src/san/blockstream.py`, `src/san/blockstore.py` and
+`src/san/client.py`, and `api/README.md` for the endpoint reference.
 
 See `api/README.md` for the full endpoint reference.

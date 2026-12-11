@@ -40,6 +40,147 @@ Revocation is per LUN and per port; revoking one port never touches another.
 only if the port's key is registered; if the volume holds an exclusive
 reservation, only the holder's port may write.
 
+## Block volumes (4 KiB sparse blocks, SANB)
+
+Alongside the JSON document, every volume carries a fixed number of 4 KiB
+blocks. Creating a volume may set the positive block count; the default is
+64 GiB (`16 777 216` blocks). Unwritten blocks and blocks explicitly zeroed
+read as all-zero. The JSON endpoints above are unchanged and keep working on
+the same volume.
+
+```json
+POST /volumes
+{"id": "v1", "block_count": 1048576}          // 4 GiB (1048576 * 4096)
+```
+
+Accepted size fields: `block_count` (canonical), `blocks` (alias), or
+`size_bytes` (positive multiple of 4096). `GET /volumes/{v}` additionally
+returns `block_count`, `block_size` (4096) and `block_extents`.
+
+### Binary stream format (`application/octet-stream`)
+
+All multi-block operations use one big-endian stream, magic `SANB`:
+
+```
+magic(4) = "SANB"
+segment_count(4, u32)
+segment[segment_count]:
+  instruction(1, u8)       1 = write, 2 = zero, 3 = compare-write
+  start_block(8, u64)
+  block_count(4, u32)      always positive
+  payload_length(4, u32)
+  payload_crc32(4, u32)    CRC32 (IEEE) of the payload
+  payload(payload_length)
+```
+
+Payload rules:
+
+| instr | meaning | payload |
+|---|---|---|
+| `1` write | store `block_count * 4096` bytes at `start_block` | exactly `n*4096` |
+| `2` zero | mark the range all-zero (sparse) | empty (length 0) |
+| `3` compare-write | compare current blocks with the first half, then store the second half | `current(n*4096) || new(n*4096)` |
+
+Segments in one batch must stay inside the volume and must not overlap. The
+target parses the stream **streamingly** (1 MiB windows, incremental CRC and
+spooling), so a 32 MiB stream uses well below 16 MiB of additional memory on
+either side.
+
+### Commit a block stream
+
+| Method | Path |
+|---|---|
+| POST | `/volumes/{v}/blocks/stream` |
+| POST | `/volumes/{v}/block-stream` (alias) |
+| POST | `/volumes/{v}/blocks` (alias) |
+
+The raw SANB bytes are the request body. Authentication is carried out of
+band (the binary format has no auth fields), in any of these ways:
+
+* query string `?port=p1&key=k1&expected_generation=7` (canonical);
+* headers `X-SAN-Port` / `X-Port`, `X-SAN-Key` / `X-Key`,
+  `X-SAN-Expected-Generation` / `X-Expected-Generation`;
+* HTTP `Authorization: Basic base64(port:key)`.
+
+The commit verifies, in order, the registered key (`403 key_mismatch`), the
+optional `expected_generation` (`412 generation_mismatch`), and the
+reservation (`409 exclusive_reservation`), then for compare-write segments
+the current value (`409 block_compare_mismatch`, with `details.mismatch_block`).
+Every check and the whole batch are atomic: any rejection leaves all volume
+blocks, the generation and the global commit number unchanged, and the
+spooled payloads are discarded. On success the volume generation advances and
+the response is:
+
+```json
+{"volume": "v1", "commit": 9, "txn": 9, "generation": 4,
+ "segments": 3, "write_segments": 1, "zero_segments": 1,
+ "compare_segments": 1, "blocks": 4, "stream_bytes": 16455}
+```
+
+A malformed stream returns `400 block_stream_invalid` with the byte offset and
+a stable reason, e.g.:
+
+```json
+{"error": {"code": "block_stream_invalid", "reason": "segments_overlap",
+           "offset": 16413, "message": "segment 1 range [2, 4) overlaps ..."}}
+```
+
+Reason codes: `bad_magic`, `truncated_stream_header`,
+`truncated_segment_header`, `truncated_payload`, `unknown_instruction`,
+`zero_block_count`, `block_out_of_bounds`, `payload_length_mismatch`,
+`compare_length_mismatch` (a compare segment whose declared length is not
+`2*n*4096`), `segments_overlap`, `crc_mismatch`, `trailing_bytes`. The server
+stays up and keeps serving after any bad stream.
+
+### Export a block stream (send)
+
+| Method | Path | Meaning |
+|---|---|---|
+| GET | `/volumes/{v}/blocks/stream` | current volume, whole range |
+| GET | `/volumes/{v}/blocks/stream?start=0&count=1024` | ascending range (`start`/`start_block`/`begin`, `count`/`block_count`/`blocks`/`length`) |
+| GET | `/volumes/{v}/blocks/stream?commit=N` | as-of a commit |
+| GET | `/snapshots/{s}/volumes/{v}/blocks/stream` | pinned snapshot view |
+
+The response is `application/octet-stream` containing a SANB stream made only
+of instruction-`1` segments, ordered by ascending block, mutually
+non-overlapping, each payload non-all-zero (zero/hole blocks are omitted
+because empty reads are already zero). Segment headers carry the CRC of the
+emitted payload; `Content-Length` is exact and `X-SAN-Segments` gives the
+segment count. Exporting the current or a snapshot view and importing the
+bytes into an equal-size empty volume with the commit endpoint reproduces the
+full volume byte-for-byte.
+
+A streaming initiator client is provided in `src/san/client.py`:
+
+```python
+from san.client import BlockClient
+from san.blockstream import build_stream
+
+client = BlockClient("http://localhost:8080")
+client.commit_stream("v1", "p1", "k1", "incoming.sanb", expected_generation=3)
+client.export_stream("v1", "outgoing.sanb", start=0, count=8192)
+```
+
+### Snapshots, merge and recovery for blocks
+
+A snapshot pins a commit number; block reads and block exports at that commit
+resolve the per-commit sparse layout, so overwriting or zeroing blocks after
+opening a snapshot never changes the snapshot view. `POST /merge` takes the
+oldest open snapshot as its cutoff, checkpoints the block layouts, and deletes
+immutable delta files no retained layout references; the report adds
+`block_files_removed` and `block_bytes_reclaimed`. Closing all snapshots and
+merging therefore reclaims the disk held by superseded block extents online,
+without blocking reads or writes. On startup (and `POST /recover`) the
+`blocks/staging/` spool directory is cleared (`cleaned_staging` in the report)
+while committed delta files and their transactions are replayed idempotently.
+
+Built-in fixtures for every malformed case live under
+`samples/block_streams/` (generated by `samples/make_block_samples.py` with
+`EXPECTED.json` offsets/reasons); the suites `tests/test_block_stream.py`,
+`tests/test_block_samples.py` and `tests/test_block_http.py` cover codec,
+engine semantics, HTTP, round-trip, snapshots, merge, recovery and the
+32 MiB memory bound.
+
 ## Reservations
 
 | Method | Path | Body |

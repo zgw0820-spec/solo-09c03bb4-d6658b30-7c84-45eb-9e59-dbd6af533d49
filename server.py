@@ -14,12 +14,13 @@ import os
 import sys
 import threading
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
-from urllib.parse import urlparse, parse_qs
+from urllib.parse import urlparse, parse_qs, unquote
 
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), "src"))
 
 from san.engine import Engine  # noqa: E402
 from san.errors import ApiError  # noqa: E402
+from san.blockstream import BlockStreamError  # noqa: E402
 
 
 DATA_DIR = os.environ.get("SAN_DATA_DIR", "/data")
@@ -28,6 +29,35 @@ PORT = int(os.environ.get("SAN_PORT", "8080"))
 
 engine = Engine(DATA_DIR, fsync=os.environ.get("SAN_FSYNC", "1") != "0")
 engine.start()
+
+
+class LimitedReader:
+    """Read at most ``limit`` bytes from a request stream (Content-Length).
+
+    The block parser must never read past the request body into a keep-alive
+    connection's next request.
+    """
+
+    def __init__(self, rfile, limit):
+        self.rfile = rfile
+        self.remaining = max(0, int(limit))
+
+    def read(self, n=-1):
+        if self.remaining <= 0:
+            return b""
+        if n is None or n < 0 or n > self.remaining:
+            n = self.remaining
+        chunk = self.rfile.read(n)
+        if chunk is None:
+            chunk = b""
+        self.remaining -= len(chunk)
+        return chunk
+
+    def drain(self, chunk_size=1 << 20):
+        while self.remaining > 0:
+            chunk = self.read(min(chunk_size, self.remaining))
+            if not chunk:
+                break
 
 
 class Handler(BaseHTTPRequestHandler):
@@ -52,6 +82,26 @@ class Handler(BaseHTTPRequestHandler):
         if err.status == 503:
             payload["error"]["invalidated"] = True
         self._send(err.status, payload)
+
+    def _send_block_error(self, err):
+        body = json.dumps({"error": err.to_dict()}, sort_keys=True).encode()
+        self.send_response(400)
+        self.send_header("Content-Type", "application/json")
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
+
+    def _send_binary_stream(self, chunks, length, extra_headers=None):
+        self.send_response(200)
+        self.send_header("Content-Type", "application/octet-stream")
+        self.send_header("Content-Length", str(length))
+        self.send_header("X-SAN-Format", "SANB/1")
+        for key, value in (extra_headers or {}).items():
+            self.send_header(key, str(value))
+        self.end_headers()
+        for chunk in chunks:
+            if chunk:
+                self.wfile.write(chunk)
 
     def _body(self):
         try:
@@ -85,6 +135,114 @@ class Handler(BaseHTTPRequestHandler):
             return body["expected_generation"]
         return self._query_int(qs, "expected_generation")
 
+    # ------------------------------------------------------- block streams
+    @staticmethod
+    def _is_block_commit_route(parts):
+        if len(parts) >= 3 and parts[0] == "volumes":
+            tail = parts[2:]
+            return (
+                tail == ["blocks", "stream"]
+                or tail == ["block", "stream"]
+                or tail == ["blocks"]
+                or tail == ["block"]
+                or tail == ["block-stream"]
+                or tail == ["block-streams"]
+            )
+        return False
+
+    def _auth_from_request(self, qs):
+        port = qs.get("port", [None])[0]
+        key = qs.get("key", [None])[0]
+        gen_raw = qs.get("expected_generation", qs.get("gen", [None]))[0]
+        if not port:
+            port = self.headers.get("X-SAN-Port") or self.headers.get("X-Port")
+        if not key:
+            key = self.headers.get("X-SAN-Key") or self.headers.get("X-Key")
+        if gen_raw is None:
+            gen_raw = (
+                self.headers.get("X-SAN-Expected-Generation")
+                or self.headers.get("X-Expected-Generation")
+                or self.headers.get("X-SAN-Generation")
+            )
+        auth = self.headers.get("Authorization")
+        if (not port or not key) and auth and auth[:6].lower() == "basic ":
+            import base64
+            try:
+                decoded = base64.b64decode(auth[6:].strip()).decode("utf-8")
+                bp, _, bk = decoded.partition(":")
+                if bp and bk:
+                    port = port or bp
+                    key = key or bk
+            except Exception:
+                pass
+        expected = None
+        if gen_raw is not None and str(gen_raw) != "":
+            try:
+                expected = int(gen_raw)
+            except (TypeError, ValueError):
+                raise ApiError(400, "invalid_request", "expected_generation must be an integer")
+        return port, key, expected
+
+    @staticmethod
+    def _block_export_params(qs):
+        def first(*names):
+            for name in names:
+                values = qs.get(name)
+                if values and values[0] != "":
+                    return values[0]
+            return None
+
+        def as_int(value, name):
+            if value is None:
+                return None
+            try:
+                return int(value)
+            except (TypeError, ValueError):
+                raise ApiError(400, "invalid_request", "%s must be an integer" % name)
+
+        start = as_int(first("start", "start_block", "begin"), "start")
+        if start is None:
+            start = 0
+        count = as_int(first("count", "block_count", "blocks", "length", "size"), "count")
+        commit = as_int(first("commit"), "commit")
+        snapshot = first("snapshot", "snapshot_id")
+        return start, count, commit, snapshot
+
+    def _handle_block_commit(self, parts, qs):
+        vid = parts[1]
+        try:
+            length = int(self.headers.get("Content-Length") or 0)
+        except ValueError:
+            raise ApiError(400, "invalid_request", "bad Content-Length")
+        reader = LimitedReader(self.rfile, length)
+        try:
+            port, key, expected = self._auth_from_request(qs)
+            if not port or not key:
+                raise ApiError(
+                    400, "missing_credentials",
+                    "block stream commit requires port and key via query, headers or Basic auth",
+                )
+            report = engine.commit_block_stream(
+                vid, port, key, reader, expected_generation=expected
+            )
+            self._send(200, report)
+        except BlockStreamError as err:
+            reader.drain()
+            self._send_block_error(err)
+        except ApiError as err:
+            reader.drain()
+            self._error(err)
+
+    def _handle_block_export(self, vid, qs, snapshot=None):
+        start, count, commit, qs_snapshot = self._block_export_params(qs)
+        plan = engine.build_export_plan(
+            vid, start=start, count=count,
+            commit=commit, snapshot=snapshot or qs_snapshot,
+        )
+        length = engine.export_length(plan)
+        chunks = engine.iter_export_bytes(plan)
+        self._send_binary_stream(chunks, length, {"X-SAN-Segments": len(plan)})
+
     # -------------------------------------------------------------- routing
     def do_GET(self):
         self._dispatch("GET")
@@ -100,6 +258,9 @@ class Handler(BaseHTTPRequestHandler):
             parsed = urlparse(self.path)
             parts = [p for p in parsed.path.split("/") if p]
             qs = parse_qs(parsed.query)
+            if method == "POST" and self._is_block_commit_route(parts):
+                self._handle_block_commit(parts, qs)
+                return
             body = self._body() if method in ("POST", "DELETE") else {}
             self._route(method, parts, qs, body)
         except ApiError as err:
@@ -107,7 +268,10 @@ class Handler(BaseHTTPRequestHandler):
         except BrokenPipeError:
             pass
         except Exception as exc:  # never let a request kill the target
-            self._send(500, {"error": {"code": "internal_error", "message": str(exc)}})
+            try:
+                self._send(500, {"error": {"code": "internal_error", "message": str(exc)}})
+            except Exception:
+                pass
 
     def _route(self, method, parts, qs, body):
         if not parts:
@@ -138,6 +302,12 @@ class Handler(BaseHTTPRequestHandler):
                 return self._send(200, engine.snapshot_volumes(rest[0]))
             if len(rest) == 3 and rest[1] == "volumes" and method == "GET":
                 return self._send(200, engine.snapshot_volume(rest[0], rest[2]))
+            if method == "GET" and len(rest) >= 4 and rest[1] == "volumes":
+                tail = rest[3:]
+                if (tail == ["blocks", "stream"] or tail == ["block", "stream"]
+                        or tail == ["blocks"] or tail == ["block"]
+                        or tail == ["block-stream"] or tail == ["block-streams"]):
+                    return self._handle_block_export(rest[2], qs, snapshot=rest[0])
             raise ApiError(404, "not_found", "unknown snapshot route")
 
         if head == "preempt" and method == "POST" and not rest:
@@ -159,9 +329,19 @@ class Handler(BaseHTTPRequestHandler):
                 if method == "POST":
                     if "id" not in body:
                         raise ApiError(400, "invalid_request", "missing field 'id'")
-                    return self._send(201, engine.create_volume(body["id"]))
+                    return self._send(201, engine.create_volume(
+                        body["id"],
+                        block_count=body.get("block_count", body.get("blocks")),
+                        size_bytes=body.get("size_bytes"),
+                    ))
                 raise ApiError(405, "method_not_allowed", "method not allowed")
             vid = rest[0]
+            if method == "GET" and len(rest) >= 2:
+                tail = rest[1:]
+                if (tail == ["blocks", "stream"] or tail == ["block", "stream"]
+                        or tail == ["blocks"] or tail == ["block"]
+                        or tail == ["block-stream"] or tail == ["block-streams"]):
+                    return self._handle_block_export(vid, qs)
             if len(rest) == 1:
                 if method == "GET":
                     q_commit = self._query_int(qs, "commit")
